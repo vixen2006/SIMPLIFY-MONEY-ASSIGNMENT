@@ -121,3 +121,25 @@ class InstalmentResponse(BaseModel):
 class AdvanceDayResponse(BaseModel):
     new_date: str
     instalments_run: list[InstalmentResponse]
+
+
+# ---------------------------------------------------------------------------
+# Chat models
+# ---------------------------------------------------------------------------
+
+class ChatRequest(BaseModel):
+    user_id: str = Field(..., min_length=1, max_length=64)
+    message: str = Field(..., min_length=1, max_length=2000)
+    quote_id: Optional[int] = None   # present when user is confirming a quote
+    sip_id:   Optional[int] = None   # present when user is confirming a SIP action
+
+
+class ChatResponse(BaseModel):
+    reply: str
+    action: str             # none | show_quote | purchase_done | show_sip_form |
+                            #        sip_done | show_sip_list
+    quote:    Optional[dict] = None
+    purchase: Optional[dict] = None
+    sip:      Optional[dict] = None
+    intent:   str = ""      # for debugging / AI disclosure
+    source:   str = ""      # "llm" or "rules"

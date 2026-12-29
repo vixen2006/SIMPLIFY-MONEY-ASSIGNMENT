@@ -3,30 +3,35 @@ FastAPI application entry point.
 
 Routes
 ------
-GET  /                    → plain HTML demo page
-POST /quotes              → create (or retrieve) a price quote
-POST /purchases           → confirm a quote and record the purchase
-GET  /ledger              → list all purchases for a user
-POST /sips                → create a SIP
-GET  /sips                → list SIPs for a user
-POST /sips/{id}/pause     → pause an active SIP
-POST /sips/{id}/cancel    → cancel an active or paused SIP
-POST /demo/advance-day    → (demo only) advance the clock by one day and run due instalments
+GET  /                    -> plain HTML demo page
+POST /chat                -> chat endpoint (intent detection + action)
+POST /quotes              -> create (or retrieve) a price quote
+POST /purchases           -> confirm a quote and record the purchase
+GET  /ledger              -> list all purchases for a user
+POST /sips                -> create a SIP
+GET  /sips                -> list SIPs for a user
+POST /sips/{id}/pause     -> pause an active SIP
+POST /sips/{id}/cancel    -> cancel an active or paused SIP
+POST /demo/advance-day    -> (demo only) advance the clock by one day and run due instalments
+GET  /demo/date           -> current demo clock date
 
 All monetary values travel as strings to avoid JSON float conversion.
 """
 
+import datetime
 import logging
-import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
+from app.chat import handle_chat
 from app.clock import advance_fake_day, set_fake_today, today
 from app.db import create_tables
 from app.models import (
     AdvanceDayResponse,
+    ChatRequest,
+    ChatResponse,
     ErrorResponse,
     LedgerResponse,
     PurchaseRequest,
@@ -38,9 +43,14 @@ from app.models import (
 )
 from app.money import GoldCalculationError
 from app.purchases import confirm_purchase, create_quote, get_ledger
-from app.sips import SipError, cancel_sip, create_sip, list_sips, pause_sip, run_all_due_instalments
-
-import datetime
+from app.sips import (
+    SipError,
+    cancel_sip,
+    create_sip,
+    list_sips,
+    pause_sip,
+    run_all_due_instalments,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -52,18 +62,32 @@ logger = logging.getLogger("goldbot.main")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await create_tables()
-    # Seed the demo clock to today's real date so the demo starts coherently
     set_fake_today(datetime.date.today())
     logger.info("startup: tables ready, demo clock seeded to %s", today())
     yield
     logger.info("shutdown")
 
 
-app = FastAPI(title="Gold Bot", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Gold Bot", version="0.4.0", lifespan=lifespan)
 
 
 # ---------------------------------------------------------------------------
-# Purchase routes (unchanged)
+# Chat
+# ---------------------------------------------------------------------------
+
+@app.post("/chat", response_model=ChatResponse)
+async def post_chat(req: ChatRequest):
+    result = await handle_chat(
+        user_id=req.user_id,
+        message=req.message,
+        quote_id=req.quote_id,
+        sip_id=req.sip_id,
+    )
+    return ChatResponse(**result)
+
+
+# ---------------------------------------------------------------------------
+# Purchases
 # ---------------------------------------------------------------------------
 
 @app.post("/quotes", response_model=QuoteResponse, responses={400: {"model": ErrorResponse}})
@@ -82,13 +106,13 @@ async def post_purchase(req: PurchaseRequest):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-@app.get("/ledger", response_model=LedgerResponse, responses={400: {"model": ErrorResponse}})
+@app.get("/ledger", response_model=LedgerResponse)
 async def get_user_ledger(user_id: str = Query(..., min_length=1, max_length=64)):
     return await get_ledger(user_id)
 
 
 # ---------------------------------------------------------------------------
-# SIP routes
+# SIPs
 # ---------------------------------------------------------------------------
 
 @app.post("/sips", response_model=SipResponse, responses={400: {"model": ErrorResponse}})
@@ -123,26 +147,18 @@ async def post_cancel_sip(sip_id: int, user_id: str = Query(..., min_length=1, m
 
 
 # ---------------------------------------------------------------------------
-# Demo endpoint
+# Demo endpoints
 # ---------------------------------------------------------------------------
 
 @app.post("/demo/advance-day", response_model=AdvanceDayResponse)
 async def advance_day():
-    """
-    Advance the demo clock by one day, then run all due SIP instalments.
-    The scheduler runs as-of the new date, so a SIP due on that date fires.
-    """
     new_date = advance_fake_day()
     instalments = await run_all_due_instalments(as_of=new_date)
-    return AdvanceDayResponse(
-        new_date=new_date.isoformat(),
-        instalments_run=instalments,
-    )
+    return AdvanceDayResponse(new_date=new_date.isoformat(), instalments_run=instalments)
 
 
 @app.get("/demo/date")
 async def get_demo_date():
-    """Return the current demo clock date."""
     return {"date": today().isoformat()}
 
 
@@ -165,30 +181,37 @@ _HTML = """<!DOCTYPE html>
   h2 { margin-top: 32px; border-bottom: 1px solid #ddd; padding-bottom: 4px; }
   input, select { padding: 6px; margin: 4px 0; width: 100%; box-sizing: border-box; }
   button { padding: 8px 16px; margin: 4px 2px; cursor: pointer; }
-  .card { border: 1px solid #ccc; border-radius: 6px; padding: 16px; margin: 12px 0; background:#fafafa; }
+  .card { border: 1px solid #ccc; border-radius: 6px; padding: 16px; margin: 12px 0; background: #fafafa; }
   .card p { margin: 4px 0; }
   .ok  { color: #080; }
   .err { color: #c00; }
-  table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size:0.88em; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.88em; }
   th, td { border: 1px solid #ddd; padding: 5px 8px; text-align: left; }
   th { background: #f0f0f0; }
-  .demo-bar { background:#fffbe6; border:1px solid #ffe58f; border-radius:6px;
-              padding:12px 16px; margin-bottom:16px; }
-  .demo-bar b { font-size:1.05em; }
-  #demoDate { font-weight:bold; font-size:1.1em; }
-  .tag-active    { color:#080; font-weight:bold; }
-  .tag-paused    { color:#a60; font-weight:bold; }
-  .tag-cancelled { color:#888; }
-  .tag-completed { color:#080; }
-  .tag-skipped   { color:#888; }
-  .tag-pending   { color:#a60; }
+  .demo-bar { background: #fffbe6; border: 1px solid #ffe58f; border-radius: 6px;
+              padding: 12px 16px; margin-bottom: 16px; }
+  #demoDate { font-weight: bold; font-size: 1.1em; }
+  .tag-active    { color: #080; font-weight: bold; }
+  .tag-paused    { color: #a60; font-weight: bold; }
+  .tag-cancelled { color: #888; }
+  /* Chat */
+  #chatWindow { border: 1px solid #ccc; border-radius: 6px; height: 300px;
+                overflow-y: auto; padding: 12px; background: #fff; margin-bottom: 8px; }
+  .msg { margin: 6px 0; line-height: 1.5; }
+  .msg.user { text-align: right; }
+  .msg.user span { background: #0066cc; color: #fff; border-radius: 12px 12px 2px 12px;
+                   padding: 6px 12px; display: inline-block; max-width: 80%; white-space: pre-wrap; }
+  .msg.bot span  { background: #f0f0f0; color: #111; border-radius: 12px 12px 12px 2px;
+                   padding: 6px 12px; display: inline-block; max-width: 80%; white-space: pre-wrap; }
+  .intent-tag { font-size: 0.72em; color: #999; margin-left: 6px; }
+  #chatRow { display: flex; gap: 6px; }
+  #chatInput { flex: 1; padding: 8px; }
 </style>
 </head>
 <body>
 
 <h1>Gold Bot — Demo</h1>
 
-<!-- Demo control bar -->
 <div class="demo-bar">
   <b>Demo controls</b><br>
   User:&nbsp;
@@ -197,25 +220,33 @@ _HTML = """<!DOCTYPE html>
     <option value="bob">bob</option>
     <option value="carol">carol</option>
   </select>
-  &nbsp;&nbsp;
-  Demo date: <span id="demoDate">…</span>
-  &nbsp;&nbsp;
-  <button onclick="advanceDay()">▶ Advance one day</button>
+  &nbsp;&nbsp; Demo date: <span id="demoDate">…</span> &nbsp;&nbsp;
+  <button onclick="advanceDay()">&#9654; Advance one day</button>
   &nbsp;&nbsp;
   Price source:
-  <select id="priceSwitch" onchange="setPriceSource()" style="width:auto;display:inline-block;">
-    <option value="0">✔ OK</option>
-    <option value="1">✘ Down</option>
+  <select id="priceSwitch" onchange="setPriceNote()" style="width:auto;display:inline-block;">
+    <option value="0">&#10004; OK</option>
+    <option value="1">&#10008; Down</option>
   </select>
-  <span id="demoStatus" style="margin-left:12px;"></span>
+  <span id="demoStatus" style="margin-left:12px;" class="ok"></span>
 </div>
 
 <p id="status" class="ok"></p>
 
-<!-- One-time purchase -->
+<!-- CHAT -->
+<h2>Chat</h2>
+<div id="chatWindow"></div>
+<div id="chatRow">
+  <input id="chatInput" type="text"
+         placeholder="e.g. 'Buy gold worth 500' or 'Set up a monthly SIP of 1000'"
+         onkeydown="if(event.key==='Enter')sendChat()" />
+  <button onclick="sendChat()">Send</button>
+</div>
+
+<!-- ONE-TIME PURCHASE -->
 <h2>One-time Purchase</h2>
 <div class="card">
-  <label>Amount (₹):<input id="amountInput" type="text" value="500" /></label>
+  <label>Amount (&#8377;):<input id="amountInput" type="text" value="500" /></label>
   <button onclick="getQuote()">Get Quote</button>
   <div id="quoteResult"></div>
 </div>
@@ -223,7 +254,7 @@ _HTML = """<!DOCTYPE html>
 <!-- SIP -->
 <h2>Create a SIP</h2>
 <div class="card">
-  <label>Amount (₹):<input id="sipAmount" type="text" value="500" /></label>
+  <label>Amount (&#8377;):<input id="sipAmount" type="text" value="500" /></label>
   <label>Frequency:
     <select id="sipFreq">
       <option value="daily">Daily</option>
@@ -233,14 +264,13 @@ _HTML = """<!DOCTYPE html>
   </label>
   <label>Start date:<input id="sipStart" type="date" /></label>
   <button onclick="createSip()">Create SIP</button>
-  <div id="sipCreateResult"></div>
 </div>
 
 <h2>My SIPs</h2>
 <button onclick="loadSips()">Refresh SIPs</button>
 <div id="sipList"></div>
 
-<!-- Ledger -->
+<!-- LEDGER -->
 <h2>Ledger</h2>
 <button onclick="loadLedger()">Refresh Ledger</button>
 <div id="ledgerResult"></div>
@@ -248,12 +278,12 @@ _HTML = """<!DOCTYPE html>
 <script>
 function uuid() {
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
-    const r = Math.random()*16|0;
-    return (c==='x'?r:(r&0x3|0x8)).toString(16);
+    const r = Math.random() * 16 | 0;
+    return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
   });
 }
 function userId() { return document.getElementById('userSelect').value; }
-function status(msg, err) {
+function setStatus(msg, err) {
   const el = document.getElementById('status');
   el.textContent = msg; el.className = err ? 'err' : 'ok';
 }
@@ -267,92 +297,141 @@ let currentQuote = null;
 function onUserChange() {
   currentQuote = null;
   document.getElementById('quoteResult').innerHTML = '';
-  document.getElementById('sipCreateResult').innerHTML = '';
-  status('');
-  loadSips();
-  loadLedger();
+  setStatus('');
+  loadSips(); loadLedger();
 }
 
-// --- Demo clock ---
 async function loadDemoDate() {
   const r = await fetch('/demo/date');
   const d = await r.json();
   document.getElementById('demoDate').textContent = d.date;
-  // Pre-fill SIP start date with demo date
   document.getElementById('sipStart').value = d.date;
 }
 
 async function advanceDay() {
-  demoStatus('Advancing…');
-  const r = await fetch('/demo/advance-day', {method:'POST'});
+  demoStatus('Advancing...');
+  const r = await fetch('/demo/advance-day', { method: 'POST' });
   const d = await r.json();
   document.getElementById('demoDate').textContent = d.new_date;
   document.getElementById('sipStart').value = d.new_date;
   const n = d.instalments_run.length;
-  demoStatus(n > 0 ? `Day advanced. ${n} instalment(s) ran.` : 'Day advanced. No instalments due.');
-  loadSips();
-  loadLedger();
+  demoStatus(n > 0 ? 'Day advanced. ' + n + ' instalment(s) ran.' : 'Day advanced. No instalments due.');
+  loadSips(); loadLedger();
 }
 
-async function setPriceSource() {
+function setPriceNote() {
   const val = document.getElementById('priceSwitch').value;
-  // We set an env-equivalent by calling a small helper — but since we can't
-  // set server env from JS, the user must restart with PRICE_SOURCE_DOWN=1.
-  // The switch is a visual reminder only; the label updates accordingly.
-  demoStatus(val==='1'
-    ? 'Restart with PRICE_SOURCE_DOWN=1 to simulate failure.'
+  demoStatus(val === '1'
+    ? 'Restart server with PRICE_SOURCE_DOWN=1 to simulate failure.'
     : 'Remove PRICE_SOURCE_DOWN to restore prices.');
 }
 
-// --- Quote ---
-async function getQuote() {
-  const amount = document.getElementById('amountInput').value.trim();
-  status('Fetching quote…');
+// ---- CHAT ----
+function appendMsg(text, role, tag) {
+  const win = document.getElementById('chatWindow');
+  const div = document.createElement('div');
+  div.className = 'msg ' + role;
+  const span = document.createElement('span');
+  span.textContent = text;
+  div.appendChild(span);
+  if (tag) {
+    const t = document.createElement('span');
+    t.className = 'intent-tag';
+    t.textContent = '[' + tag + ']';
+    div.appendChild(t);
+  }
+  win.appendChild(div);
+  win.scrollTop = win.scrollHeight;
+}
+
+async function sendChat() {
+  const input = document.getElementById('chatInput');
+  const msg = input.value.trim();
+  if (!msg) return;
+  input.value = '';
+  appendMsg(msg, 'user');
+
   try {
-    const res = await fetch('/quotes', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({user_id:userId(), amount_inr:amount, quote_key:uuid()})
+    const res = await fetch('/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: userId(),
+        message: msg,
+        quote_id: currentQuote ? currentQuote.quote_id : null,
+        sip_id: null,
+      }),
     });
     const data = await res.json();
-    if (!res.ok) { status(data.detail, true); return; }
+    if (!res.ok) { appendMsg('Error: ' + (data.detail || 'unknown'), 'bot'); return; }
+
+    const tag = data.intent + ' (' + data.source + ')';
+    appendMsg(data.reply, 'bot', tag);
+
+    if (data.action === 'show_quote' && data.quote) {
+      currentQuote = data.quote;
+      renderQuoteCard(data.quote);
+    } else if (data.action === 'purchase_done') {
+      currentQuote = null;
+      document.getElementById('quoteResult').innerHTML = '';
+      loadLedger();
+    } else if (data.action === 'sip_done' || data.action === 'show_sip_list') {
+      loadSips();
+    }
+  } catch (e) { appendMsg('Network error: ' + e, 'bot'); }
+}
+
+// ---- DIRECT QUOTE ----
+async function getQuote() {
+  const amount = document.getElementById('amountInput').value.trim();
+  setStatus('Fetching quote...');
+  try {
+    const res = await fetch('/quotes', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: userId(), amount_inr: amount, quote_key: uuid() }),
+    });
+    const data = await res.json();
+    if (!res.ok) { setStatus(data.detail, true); return; }
     currentQuote = data;
-    document.getElementById('quoteResult').innerHTML = `
-      <div class="card">
-        <p><b>Amount:</b> ₹${data.amount_inr} &nbsp;|&nbsp;
-           <b>Gold:</b> ${data.grams} g &nbsp;|&nbsp;
-           <b>GST:</b> ₹${data.gst_inr} &nbsp;|&nbsp;
-           <b>Price:</b> ₹${data.price_per_gram}/g</p>
-        <button onclick="confirmPurchase()">✔ Confirm</button>
-        <button onclick="cancelQuote()">✘ Cancel</button>
-      </div>`;
-    status('Quote ready.');
-  } catch(e) { status('Network error: '+e, true); }
+    renderQuoteCard(data);
+    setStatus('Quote ready.');
+  } catch (e) { setStatus('Network error: ' + e, true); }
+}
+
+function renderQuoteCard(q) {
+  document.getElementById('quoteResult').innerHTML =
+    '<div class="card"><p><b>Amount:</b> &#8377;' + q.amount_inr +
+    ' &nbsp;|&nbsp; <b>Gold:</b> ' + q.grams + ' g' +
+    ' &nbsp;|&nbsp; <b>GST:</b> &#8377;' + q.gst_inr +
+    ' &nbsp;|&nbsp; <b>Price:</b> &#8377;' + q.price_per_gram + '/g</p>' +
+    '<button onclick="confirmPurchase()">&#10004; Confirm</button>' +
+    '<button onclick="cancelQuote()">&#10008; Cancel</button></div>';
 }
 
 function cancelQuote() {
   currentQuote = null;
   document.getElementById('quoteResult').innerHTML = '';
-  status('Quote cancelled.');
+  setStatus('Quote cancelled.');
 }
 
 async function confirmPurchase() {
-  if (!currentQuote) { status('No active quote.', true); return; }
-  status('Confirming…');
+  if (!currentQuote) { setStatus('No active quote.', true); return; }
+  setStatus('Confirming...');
   try {
     const res = await fetch('/purchases', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({user_id:userId(), quote_id:currentQuote.quote_id, purchase_key:uuid()})
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: userId(), quote_id: currentQuote.quote_id, purchase_key: uuid() }),
     });
     const data = await res.json();
-    if (!res.ok) { status(data.detail, true); return; }
-    status(`Confirmed — ${data.grams} g added to ledger.`);
+    if (!res.ok) { setStatus(data.detail, true); return; }
+    setStatus('Confirmed — ' + data.grams + ' g added to ledger.');
     currentQuote = null;
     document.getElementById('quoteResult').innerHTML = '';
     loadLedger();
-  } catch(e) { status('Network error: '+e, true); }
+  } catch (e) { setStatus('Network error: ' + e, true); }
 }
 
-// --- SIP ---
+// ---- SIP ----
 async function createSip() {
   const payload = {
     user_id: userId(),
@@ -361,97 +440,73 @@ async function createSip() {
     start_date: document.getElementById('sipStart').value,
     sip_key: uuid(),
   };
-  status('Creating SIP…');
+  setStatus('Creating SIP...');
   try {
     const res = await fetch('/sips', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify(payload)
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     });
     const data = await res.json();
-    if (!res.ok) { status(data.detail, true); return; }
-    status(`SIP created — ₹${data.amount_inr} ${data.frequency}, first due ${data.next_due}.`);
-    document.getElementById('sipCreateResult').innerHTML = '';
+    if (!res.ok) { setStatus(data.detail, true); return; }
+    setStatus('SIP created — ' + data.frequency + ' x &#8377;' + data.amount_inr + ', first due ' + data.next_due + '.');
     loadSips();
-  } catch(e) { status('Network error: '+e, true); }
+  } catch (e) { setStatus('Network error: ' + e, true); }
 }
 
 async function loadSips() {
   try {
-    const res = await fetch('/sips?user_id='+encodeURIComponent(userId()));
+    const res = await fetch('/sips?user_id=' + encodeURIComponent(userId()));
     const data = await res.json();
-    if (!res.ok) { document.getElementById('sipList').innerHTML='<p class="err">Error loading SIPs.</p>'; return; }
-    renderSips(data);
-  } catch(e) { document.getElementById('sipList').innerHTML='<p class="err">Network error.</p>'; }
-}
-
-function renderSips(sips) {
-  if (!sips.length) {
-    document.getElementById('sipList').innerHTML = '<p>No SIPs yet.</p>';
-    return;
-  }
-  const rows = sips.map(s => `
-    <tr>
-      <td>${s.sip_id}</td>
-      <td>₹${s.amount_inr}</td>
-      <td>${s.frequency}</td>
-      <td>${s.next_due}</td>
-      <td><span class="tag-${s.status}">${s.status}</span></td>
-      <td>
-        ${s.status==='active'   ? `<button onclick="sipAction(${s.sip_id},'pause')">Pause</button>` : ''}
-        ${s.status!=='cancelled'? `<button onclick="sipAction(${s.sip_id},'cancel')">Cancel</button>` : ''}
-      </td>
-    </tr>`).join('');
-  document.getElementById('sipList').innerHTML = `
-    <table>
-      <thead><tr><th>#</th><th>Amount</th><th>Freq</th><th>Next due</th><th>Status</th><th>Actions</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table>`;
+    if (!res.ok) { document.getElementById('sipList').innerHTML = '<p class="err">Error.</p>'; return; }
+    if (!data.length) { document.getElementById('sipList').innerHTML = '<p>No SIPs yet.</p>'; return; }
+    const rows = data.map(s =>
+      '<tr><td>' + s.sip_id + '</td><td>&#8377;' + s.amount_inr + '</td><td>' + s.frequency +
+      '</td><td>' + s.next_due + '</td><td><span class="tag-' + s.status + '">' + s.status + '</span></td><td>' +
+      (s.status === 'active' ? '<button onclick="sipAction(' + s.sip_id + ',\'pause\')">Pause</button>' : '') +
+      (s.status !== 'cancelled' ? '<button onclick="sipAction(' + s.sip_id + ',\'cancel\')">Cancel</button>' : '') +
+      '</td></tr>'
+    ).join('');
+    document.getElementById('sipList').innerHTML =
+      '<table><thead><tr><th>#</th><th>Amount</th><th>Freq</th><th>Next due</th><th>Status</th><th>Actions</th></tr></thead><tbody>' +
+      rows + '</tbody></table>';
+  } catch (e) { document.getElementById('sipList').innerHTML = '<p class="err">Network error.</p>'; }
 }
 
 async function sipAction(id, action) {
-  status(`${action}ing SIP ${id}…`);
+  setStatus(action + 'ing SIP ' + id + '...');
   try {
-    const res = await fetch(`/sips/${id}/${action}?user_id=`+encodeURIComponent(userId()), {method:'POST'});
+    const res = await fetch('/sips/' + id + '/' + action + '?user_id=' + encodeURIComponent(userId()), { method: 'POST' });
     const data = await res.json();
-    if (!res.ok) { status(data.detail, true); return; }
-    status(`SIP ${id} is now ${data.status}.`);
+    if (!res.ok) { setStatus(data.detail, true); return; }
+    setStatus('SIP ' + id + ' is now ' + data.status + '.');
     loadSips();
-  } catch(e) { status('Network error: '+e, true); }
+  } catch (e) { setStatus('Network error: ' + e, true); }
 }
 
-// --- Ledger ---
+// ---- LEDGER ----
 async function loadLedger() {
   try {
-    const res = await fetch('/ledger?user_id='+encodeURIComponent(userId()));
+    const res = await fetch('/ledger?user_id=' + encodeURIComponent(userId()));
     const data = await res.json();
-    renderLedger(data);
-  } catch(e) { document.getElementById('ledgerResult').innerHTML='<p class="err">Network error.</p>'; }
+    if (!data.entries.length) {
+      document.getElementById('ledgerResult').innerHTML = '<p>No purchases yet.</p>'; return;
+    }
+    const rows = data.entries.map(e =>
+      '<tr><td>' + e.purchased_at.replace('T', ' ').replace('Z', '') +
+      '</td><td>&#8377;' + e.amount_inr +
+      '</td><td>&#8377;' + e.gold_value_inr +
+      '</td><td>&#8377;' + e.gst_inr +
+      '</td><td>' + e.grams + ' g</td><td>&#8377;' + e.price_per_gram + '/g</td></tr>'
+    ).join('');
+    document.getElementById('ledgerResult').innerHTML =
+      '<table><thead><tr><th>Date</th><th>Amount</th><th>Gold value</th><th>GST</th><th>Grams</th><th>Price</th></tr></thead><tbody>' +
+      rows +
+      '</tbody><tfoot><tr><td><b>Total</b></td><td><b>&#8377;' + data.total_amount_inr +
+      '</b></td><td colspan="2"></td><td><b>' + data.total_grams + ' g</b></td><td></td></tr></tfoot></table>';
+  } catch (e) { document.getElementById('ledgerResult').innerHTML = '<p class="err">Network error.</p>'; }
 }
 
-function renderLedger(data) {
-  if (!data.entries.length) {
-    document.getElementById('ledgerResult').innerHTML = '<p>No purchases yet.</p>';
-    return;
-  }
-  const rows = data.entries.map(e => `
-    <tr>
-      <td>${e.purchased_at.replace('T',' ').replace('Z','')}</td>
-      <td>₹${e.amount_inr}</td><td>₹${e.gold_value_inr}</td>
-      <td>₹${e.gst_inr}</td><td>${e.grams} g</td><td>₹${e.price_per_gram}/g</td>
-    </tr>`).join('');
-  document.getElementById('ledgerResult').innerHTML = `
-    <table>
-      <thead><tr><th>Date</th><th>Amount</th><th>Gold value</th><th>GST</th><th>Grams</th><th>Price</th></tr></thead>
-      <tbody>${rows}</tbody>
-      <tfoot><tr><td><b>Total</b></td><td><b>₹${data.total_amount_inr}</b></td>
-        <td colspan="2"></td><td><b>${data.total_grams} g</b></td><td></td></tr></tfoot>
-    </table>`;
-}
-
-// Init
-loadDemoDate();
-loadSips();
-loadLedger();
+loadDemoDate(); loadSips(); loadLedger();
 </script>
 </body>
 </html>

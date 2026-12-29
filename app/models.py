@@ -132,6 +132,7 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     quote_id: Optional[int] = None   # present when user is confirming a quote
     sip_id:   Optional[int] = None   # present when user is confirming a SIP action
+    is_first_message: Optional[bool] = None  # True on first turn of a session
 
 
 class ChatResponse(BaseModel):

@@ -20,6 +20,7 @@ All monetary values travel as strings to avoid JSON float conversion.
 
 import datetime
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query
@@ -63,6 +64,15 @@ logger = logging.getLogger("goldbot.main")
 async def lifespan(app: FastAPI):
     await create_tables()
     set_fake_today(datetime.date.today())
+    groq_set = bool(os.getenv("GROQ_API_KEY", "").strip())
+    gemini_set = bool(os.getenv("GEMINI_API_KEY", "").strip())
+    active = "groq" if groq_set else ("gemini" if gemini_set else "rules-only")
+    logger.info(
+        "startup: LLM keys — GROQ_API_KEY=%s, GEMINI_API_KEY=%s (provider=%s)",
+        "set" if groq_set else "missing",
+        "set" if gemini_set else "missing",
+        active,
+    )
     logger.info("startup: tables ready, demo clock seeded to %s", today())
     yield
     logger.info("shutdown")
@@ -82,6 +92,7 @@ async def post_chat(req: ChatRequest):
         message=req.message,
         quote_id=req.quote_id,
         sip_id=req.sip_id,
+        is_first_message=req.is_first_message,
     )
     return ChatResponse(**result)
 
@@ -293,9 +304,11 @@ function demoStatus(msg, err) {
 }
 
 let currentQuote = null;
+let isFirstTurn = true;
 
 function onUserChange() {
   currentQuote = null;
+  isFirstTurn = true;
   document.getElementById('quoteResult').innerHTML = '';
   setStatus('');
   loadSips(); loadLedger();
@@ -360,10 +373,12 @@ async function sendChat() {
         message: msg,
         quote_id: currentQuote ? currentQuote.quote_id : null,
         sip_id: null,
+        is_first_message: isFirstTurn,
       }),
     });
     const data = await res.json();
     if (!res.ok) { appendMsg('Error: ' + (data.detail || 'unknown'), 'bot'); return; }
+    isFirstTurn = false;
 
     const tag = data.intent + ' (' + data.source + ')';
     appendMsg(data.reply, 'bot', tag);
@@ -448,7 +463,7 @@ async function createSip() {
     });
     const data = await res.json();
     if (!res.ok) { setStatus(data.detail, true); return; }
-    setStatus('SIP created — ' + data.frequency + ' x &#8377;' + data.amount_inr + ', first due ' + data.next_due + '.');
+    setStatus('SIP created — ' + data.frequency + ' x ₹' + data.amount_inr + ', first due ' + data.next_due + '.');
     loadSips();
   } catch (e) { setStatus('Network error: ' + e, true); }
 }
@@ -462,8 +477,8 @@ async function loadSips() {
     const rows = data.map(s =>
       '<tr><td>' + s.sip_id + '</td><td>&#8377;' + s.amount_inr + '</td><td>' + s.frequency +
       '</td><td>' + s.next_due + '</td><td><span class="tag-' + s.status + '">' + s.status + '</span></td><td>' +
-      (s.status === 'active' ? '<button onclick="sipAction(' + s.sip_id + ',\'pause\')">Pause</button>' : '') +
-      (s.status !== 'cancelled' ? '<button onclick="sipAction(' + s.sip_id + ',\'cancel\')">Cancel</button>' : '') +
+      (s.status === 'active' ? '<button onclick="sipAction(' + s.sip_id + ',\\'pause\\')">Pause</button>' : '') +
+      (s.status !== 'cancelled' ? '<button onclick="sipAction(' + s.sip_id + ',\\'cancel\\')">Cancel</button>' : '') +
       '</td></tr>'
     ).join('');
     document.getElementById('sipList').innerHTML =

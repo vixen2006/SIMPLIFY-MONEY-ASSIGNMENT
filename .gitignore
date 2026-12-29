@@ -22,6 +22,9 @@ env/
 *.db
 *.sqlite3
 
+# Event log (runtime file, not source)
+events.jsonl
+
 # IDE
 .vscode/
 .idea/

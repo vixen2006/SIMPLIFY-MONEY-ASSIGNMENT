@@ -1,0 +1,30 @@
+version: "3.9"
+
+services:
+  goldbot:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - goldbot_data:/data
+    env_file:
+      # Create a .env file from .env.example to add your GROQ_API_KEY.
+      # The app runs without a key — it falls back to rule-based intent detection.
+      - path: .env
+        required: false
+    environment:
+      - DB_PATH=/data/gold.db
+      - LOG_PATH=/data/events.jsonl
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8000/demo/date')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  goldbot_data:
+    # Named volume — DB and event log persist across restarts.
+    # To wipe all data: docker compose down -v

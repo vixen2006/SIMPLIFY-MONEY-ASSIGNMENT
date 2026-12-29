@@ -78,3 +78,46 @@ class LedgerResponse(BaseModel):
 
 class ErrorResponse(BaseModel):
     detail: str
+
+
+# ---------------------------------------------------------------------------
+# SIP models
+# ---------------------------------------------------------------------------
+
+class SipCreateRequest(BaseModel):
+    user_id: str = Field(..., min_length=1, max_length=64)
+    amount_inr: str = Field(..., description="Instalment amount as a string, e.g. '500'")
+    frequency: str = Field(..., description="daily | weekly | monthly")
+    start_date: str = Field(..., description="First due date, YYYY-MM-DD")
+    sip_key: str = Field(..., min_length=1, max_length=64, description="Client idempotency key")
+
+
+class SipResponse(BaseModel):
+    sip_id: int
+    sip_key: str
+    user_id: str
+    amount_inr: str
+    frequency: str
+    start_date: str
+    next_due: str
+    status: str
+    created_at: str
+    already_existed: bool = False
+
+
+class InstalmentResponse(BaseModel):
+    instalment_id: int
+    sip_id: int
+    user_id: str
+    due_date: str
+    status: str           # completed | skipped | pending
+    amount_inr: Optional[str] = None
+    grams: Optional[str] = None
+    price_per_gram: Optional[str] = None
+    note: Optional[str] = None
+    executed_at: Optional[str] = None
+
+
+class AdvanceDayResponse(BaseModel):
+    new_date: str
+    instalments_run: list[InstalmentResponse]

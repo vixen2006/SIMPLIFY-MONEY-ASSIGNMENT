@@ -35,13 +35,19 @@ and why this option was picked. Write entries in your own words.
 
 ---
 
-## Entry 4 — Stateless chat (no server-side session)
+## Entry 4 — Per-user chat memory and server-side pending action
 
 **Facts to record:**
-- The frontend holds the active `quote_id` between turns and sends it back when the user confirms.
-- The server never stores a "pending chat context" — the quote row in the database is the only state that matters.
-- A "confirm" message with no `quote_id` returns a friendly prompt to get a fresh quote rather than an error.
-- This avoids session expiry, cleanup of abandoned sessions, and a second source of truth that could drift from what the frontend is showing.
+- Chat history and the pending action are stored in SQLite, scoped by `user_id`, so a user never sees another user's messages or pending action.
+- `chat_messages` keeps the transcript; `get_history()` returns the last 5 exchanges (10 messages) in normal chronological order. The LLM receives them oldest-first and the system prompt states that later messages override earlier ones and the pending action.
+- `pending_actions` stores one row per user (`kind`, `amount`, `frequency`, `start_date`, latest `quote_id`, `status`) separately from the transcript. It is the source of truth for the current amount and quote, so the bot never re-guesses state by re-reading old messages.
+- Newest message wins: "buy for 10" then "make it 20" creates a brand new quote for 20 and abandons the old one. A pending action's missing fields are filled from the most recent earlier message that had them.
+- The server ignores the client's `quote_id` when dispatching a chat confirmation — only the server-side pending quote can be confirmed. This prevents a stale quote id from confirming an old quote after a change, cancel, or double "yes".
+- Status values: `collecting` (details missing), `quoted` (buy awaiting yes), `confirm` (SIP awaiting yes), `error` (last attempt failed, details kept so "try again" works without re-asking).
+- Errors never erase the pending action. On a past SIP start date, the bad date is dropped and retrying starts from today. On an already-used/expired quote, the quote id is cleared and retrying creates a fresh quote (never auto-purchases).
+- "cancel", "no", "rehne do" clear the pending action. Ambiguous replies like "it" with something pending get one short clarifying question; they never trigger a purchase.
+- A single fresh SIP request that states amount, frequency AND an explicit start date still creates immediately (the user gave a complete explicit instruction). SIP details assembled or changed across turns are summarised and require "yes".
+- A stored pending action is a convenience, not an authorisation: every purchase still goes through `confirm_purchase` (quote must exist, belong to the user, and be unconfirmed) and every SIP through `create_sip` validation.
 
 ---
 

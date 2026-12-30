@@ -46,7 +46,7 @@ from app.models import (
     QuoteResponse,
 )
 from app.money import GoldCalculationError, calculate_quote, parse_amount
-from config import GOLD_PRICE_PER_GRAM
+from app.prices import get_price
 
 logger = logging.getLogger("goldbot.purchases")
 
@@ -67,7 +67,7 @@ async def create_quote(
     # Validate and parse amount first (raises GoldCalculationError on bad input)
     try:
         amount = parse_amount(amount_raw)
-        quote = calculate_quote(amount, GOLD_PRICE_PER_GRAM)
+        quote = calculate_quote(amount, get_price())
     except GoldCalculationError as exc:
         record(user_id, "quote.rejected", {
             "amount_raw": amount_raw,
@@ -227,9 +227,13 @@ async def confirm_purchase(
 # ---------------------------------------------------------------------------
 
 async def get_ledger(user_id: str) -> LedgerResponse:
-    """Return all purchases for a user, ordered oldest first, with running totals."""
+    """
+    Return all completed gold acquisitions for a user, ordered oldest first,
+    with running totals. Both one-time purchases and completed SIP
+    instalments are included; SIP entries are marked kind='sip'.
+    """
     async with get_db() as conn:
-        rows = await conn.execute_fetchall(
+        purchase_rows = await conn.execute_fetchall(
             """
             SELECT * FROM purchases
             WHERE user_id = ?
@@ -237,9 +241,18 @@ async def get_ledger(user_id: str) -> LedgerResponse:
             """,
             (user_id,),
         )
+        sip_rows = await conn.execute_fetchall(
+            """
+            SELECT * FROM sip_instalments
+            WHERE user_id = ? AND status = 'completed'
+            ORDER BY due_date ASC
+            """,
+            (user_id,),
+        )
 
-    entries = [
+    entries: list[LedgerEntry] = [
         LedgerEntry(
+            kind="purchase",
             purchase_id=row["id"],
             amount_inr=row["amount_inr"],
             gold_value_inr=row["gold_value_inr"],
@@ -248,8 +261,30 @@ async def get_ledger(user_id: str) -> LedgerResponse:
             price_per_gram=row["price_per_gram"],
             purchased_at=row["purchased_at"],
         )
-        for row in rows
+        for row in purchase_rows
     ]
+    for row in sip_rows:
+        # Recompute the GST split from the stored amount and price so the
+        # ledger has the same gold_value/GST fields as one-time purchases.
+        sip_quote = calculate_quote(
+            Decimal(row["amount_inr"]), Decimal(row["price_per_gram"])
+        )
+        entries.append(
+            LedgerEntry(
+                kind="sip",
+                sip_id=row["sip_id"],
+                instalment_id=row["id"],
+                due_date=row["due_date"],
+                amount_inr=row["amount_inr"],
+                gold_value_inr=str(sip_quote.gold_value_inr),
+                gst_inr=str(sip_quote.gst_inr),
+                grams=row["grams"],
+                price_per_gram=row["price_per_gram"],
+                purchased_at=row["executed_at"] or row["due_date"],
+            )
+        )
+
+    entries.sort(key=lambda e: e.purchased_at or "")
 
     total_grams = sum(
         (Decimal(e.grams) for e in entries), Decimal("0")

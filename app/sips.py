@@ -54,6 +54,7 @@ from app.db import get_db
 from app.events import record
 from app.models import InstalmentResponse, SipResponse
 from app.money import GoldCalculationError, calculate_quote, parse_amount
+from app.prices import PriceSourceError, get_price
 from config import GOLD_PRICE_PER_GRAM
 
 logger = logging.getLogger("goldbot.sips")
@@ -65,20 +66,18 @@ class SipError(ValueError):
     """Raised for SIP-specific validation and state errors."""
 
 
-class PriceSourceError(Exception):
-    """Raised when the price source is unavailable."""
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _next_monthly(base: datetime.date) -> datetime.date:
+def _next_monthly(base: datetime.date, anchor_day: Optional[int] = None) -> datetime.date:
     """
-    Return the same day-of-month in the following month, clamped to the
-    last day of that month (e.g. Jan 31 → Feb 28, Aug 31 → Sep 30).
+    Return the anchor day-of-month in the month following `base`, clamped to
+    the last day of that month. The anchor day comes from the SIP's start
+    date, so Jan 31 -> Feb 28/29 -> Mar 31 -> Apr 30 (the schedule returns to
+    the 31st after a short month).
     """
-    day = base.day
+    day = anchor_day or base.day
     month = base.month + 1
     year = base.year
     if month > 12:
@@ -90,25 +89,24 @@ def _next_monthly(base: datetime.date) -> datetime.date:
     return datetime.date(year, month, min(day, last_day))
 
 
-def _advance_due(current: datetime.date, frequency: str) -> datetime.date:
+def _advance_due(
+    current: datetime.date, frequency: str, anchor_day: Optional[int] = None
+) -> datetime.date:
     if frequency == "daily":
         return current + datetime.timedelta(days=1)
     elif frequency == "weekly":
         return current + datetime.timedelta(weeks=1)
     elif frequency == "monthly":
-        return _next_monthly(current)
+        return _next_monthly(current, anchor_day)
     raise SipError(f"Unknown frequency: {frequency}")
 
 
 def _get_price() -> Decimal:
     """
     Return the current gold price. Raises PriceSourceError when the demo
-    price-failure switch is on (PRICE_SOURCE_DOWN=1).
+    price-failure switch is on (PRICE_SOURCE_DOWN=1 or /demo/price-source).
     """
-    import os
-    if os.getenv("PRICE_SOURCE_DOWN", "0") == "1":
-        raise PriceSourceError("Gold price source is currently unavailable.")
-    return GOLD_PRICE_PER_GRAM
+    return get_price()
 
 
 def _row_to_sip(row, already_existed: bool = False) -> SipResponse:
@@ -164,8 +162,8 @@ async def create_sip(
 
     # --- validate amount ---
     try:
-        parse_amount(amount_raw)           # raises GoldCalculationError on bad input
-        calculate_quote(parse_amount(amount_raw), GOLD_PRICE_PER_GRAM)
+        amount_decimal = parse_amount(amount_raw)   # raises GoldCalculationError on bad input
+        calculate_quote(amount_decimal, GOLD_PRICE_PER_GRAM)
     except GoldCalculationError as exc:
         record(user_id, "sip.rejected", {"amount_raw": amount_raw, "reason": str(exc)})
         raise SipError(str(exc))
@@ -196,12 +194,29 @@ async def create_sip(
             record(user_id, "sip.duplicate", {"sip_id": existing[0]["id"]})
             return _row_to_sip(existing[0], already_existed=True)
 
+        # A user creating the exact same active SIP again (same amount,
+        # frequency and start date), even with a new key, gets the existing
+        # SIP instead of a duplicate schedule.
+        active_same = await conn.execute_fetchall(
+            """
+            SELECT * FROM sips
+            WHERE user_id = ? AND status = 'active'
+              AND frequency = ? AND start_date = ?
+            ORDER BY id ASC
+            """,
+            (user_id, frequency, start_date_str),
+        )
+        for row in active_same:
+            if Decimal(row["amount_inr"]) == amount_decimal:
+                record(user_id, "sip.duplicate", {"sip_id": row["id"]})
+                return _row_to_sip(row, already_existed=True)
+
         cursor = await conn.execute(
             """
             INSERT INTO sips (sip_key, user_id, amount_inr, frequency, start_date, next_due)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (sip_key, user_id, str(parse_amount(amount_raw)),
+            (sip_key, user_id, str(amount_decimal),
              frequency, start_date_str, start_date_str),
         )
         await conn.commit()
@@ -212,6 +227,12 @@ async def create_sip(
         "sip_id": sip_id, "amount": amount_raw,
         "frequency": frequency, "start_date": start_date_str,
     })
+    # A SIP starting today runs its first instalment immediately. If the
+    # price source is down the instalment is held as pending and next_due
+    # stays on today's date so it is retried later.
+    if start_date == today():
+        await run_due_instalments(sip_id, today())
+        rows = await _fetch_sip(sip_id)
     return _row_to_sip(rows)
 
 
@@ -277,31 +298,139 @@ async def run_due_instalments(sip_id: int, as_of: datetime.date) -> list[Instalm
     `as_of`. The caller supplies `as_of` so the scheduler and the demo clock
     always agree on the reference date — avoiding the race where `today()`
     is read after the clock has already ticked forward.
+
+    The entire check-charge-advance sequence for one SIP runs inside a single
+    BEGIN IMMEDIATE transaction on one connection. Two scheduler runs racing
+    on the same due date therefore serialise: the first commits the completed
+    instalment and advances next_due, and the second sees that committed state
+    and does not charge again. Journey events are written only after commit.
     """
+    events: list[tuple[str, str, dict]] = []
     async with get_db() as conn:
-        rows = await conn.execute_fetchall(
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = await conn.execute_fetchall(
+                "SELECT * FROM sips WHERE id = ?", (sip_id,)
+            )
+            if not rows or rows[0]["status"] != "active":
+                await conn.rollback()
+                return []
+            results, events = await _run_due_in_transaction(conn, rows[0], as_of)
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
+
+    for ev_user_id, ev_name, ev_data in events:
+        record(ev_user_id, ev_name, ev_data)
+    return results
+
+
+def _quote_for_sip(sip):
+    price = _get_price()
+    amount = parse_amount(sip["amount_inr"])
+    return calculate_quote(amount, price)
+
+
+async def _run_due_in_transaction(conn, sip, as_of: datetime.date):
+    """All DB work for one SIP's due instalments, inside the caller's tx."""
+    sip_id = sip["id"]
+    anchor_day = datetime.date.fromisoformat(sip["start_date"]).day
+    user_id = sip["user_id"]
+    frequency = sip["frequency"]
+    results: list[InstalmentResponse] = []
+    events: list[tuple[str, str, dict]] = []
+
+    async def set_next_due(due_date: datetime.date) -> None:
+        new_due = _advance_due(due_date, frequency, anchor_day)
+        await conn.execute(
+            "UPDATE sips SET next_due = ? WHERE id = ?",
+            (new_due.isoformat(), sip_id),
+        )
+
+    # A pending instalment is retried rather than skipped when a later due
+    # date arrives. If the price is still down it stays pending.
+    pending_rows = await conn.execute_fetchall(
+        """
+        SELECT * FROM sip_instalments
+        WHERE sip_id = ? AND status = 'pending' AND due_date <= ?
+        ORDER BY due_date ASC LIMIT 1
+        """,
+        (sip_id, as_of.isoformat()),
+    )
+    if pending_rows:
+        pending_date = datetime.date.fromisoformat(pending_rows[0]["due_date"])
+        try:
+            quote = _quote_for_sip(sip)
+            inst = await _upsert_instalment_tx(
+                conn,
+                sip_id=sip_id,
+                user_id=user_id,
+                due_date=pending_date,
+                status="completed",
+                amount_inr=str(quote.amount_inr),
+                grams=str(quote.grams),
+                price_per_gram=str(quote.price_per_gram),
+            )
+            await set_next_due(pending_date)
+            events.append((user_id, "sip.instalment.completed", {
+                "sip_id": sip_id,
+                "due_date": pending_date.isoformat(),
+                "amount": str(quote.amount_inr),
+                "grams": str(quote.grams),
+            }))
+            results.append(inst)
+        except PriceSourceError as exc:
+            inst = await _upsert_instalment_tx(
+                conn,
+                sip_id=sip_id,
+                user_id=user_id,
+                due_date=pending_date,
+                status="pending",
+                note=str(exc),
+            )
+            events.append((user_id, "sip.instalment.pending", {
+                "sip_id": sip_id,
+                "due_date": pending_date.isoformat(),
+                "reason": str(exc),
+            }))
+            results.append(inst)
+            return results, events
+        except GoldCalculationError as exc:
+            inst = await _upsert_instalment_tx(
+                conn,
+                sip_id=sip_id,
+                user_id=user_id,
+                due_date=pending_date,
+                status="skipped",
+                note=f"Calculation error: {exc}",
+            )
+            await set_next_due(pending_date)
+            events.append((user_id, "sip.instalment.skipped", {
+                "sip_id": sip_id,
+                "due_date": pending_date.isoformat(),
+                "note": str(exc),
+            }))
+            results.append(inst)
+
+        fresh = await conn.execute_fetchall(
             "SELECT * FROM sips WHERE id = ?", (sip_id,)
         )
-    if not rows:
-        return []
-    sip = rows[0]
-
-    if sip["status"] != "active":
-        return []
+        if not fresh or fresh[0]["status"] != "active":
+            return results, events
+        sip = fresh[0]
 
     current_due = datetime.date.fromisoformat(sip["next_due"])
-    user_id = sip["user_id"]
-    results: list[InstalmentResponse] = []
 
     # Build the list of all due dates from next_due up to and including as_of
     due_dates: list[datetime.date] = []
     d = current_due
     while d <= as_of:
         due_dates.append(d)
-        d = _advance_due(d, sip["frequency"])
+        d = _advance_due(d, frequency, anchor_day)
 
     if not due_dates:
-        return []
+        return results, events
 
     # Dates before the most recent one are skipped (missed-instalment policy)
     dates_to_skip = due_dates[:-1]
@@ -309,34 +438,33 @@ async def run_due_instalments(sip_id: int, as_of: datetime.date) -> list[Instalm
 
     # --- record skipped dates ---
     for skip_date in dates_to_skip:
-        inst = await _upsert_instalment(
-            sip_id=sip["id"],
+        inst = await _upsert_instalment_tx(
+            conn,
+            sip_id=sip_id,
             user_id=user_id,
             due_date=skip_date,
             status="skipped",
             note="Missed while app was offline (skipped per policy)",
         )
-        record(user_id, "sip.instalment.skipped", {
+        events.append((user_id, "sip.instalment.skipped", {
             "sip_id": sip_id, "due_date": skip_date.isoformat(),
             "note": "offline-missed",
-        })
+        }))
         results.append(inst)
 
     # --- attempt the most recent due date ---
-    # Check if already completed (scheduler called twice for same date)
-    existing = await _get_instalment(sip["id"], date_to_run)
+    # Check if already completed (scheduler called twice for same date).
+    existing = await _get_instalment_tx(conn, sip_id, date_to_run)
     if existing and existing["status"] == "completed":
-        await _advance_next_due(sip["id"], date_to_run, sip["frequency"])
+        await set_next_due(date_to_run)
         results.append(_row_to_instalment(existing))
-        return results
+        return results, events
 
     try:
-        price = _get_price()
-        amount = parse_amount(sip["amount_inr"])
-        quote = calculate_quote(amount, price)
-
-        inst = await _upsert_instalment(
-            sip_id=sip["id"],
+        quote = _quote_for_sip(sip)
+        inst = await _upsert_instalment_tx(
+            conn,
+            sip_id=sip_id,
             user_id=user_id,
             due_date=date_to_run,
             status="completed",
@@ -344,48 +472,49 @@ async def run_due_instalments(sip_id: int, as_of: datetime.date) -> list[Instalm
             grams=str(quote.grams),
             price_per_gram=str(quote.price_per_gram),
         )
-        await _advance_next_due(sip["id"], date_to_run, sip["frequency"])
-
-        record(user_id, "sip.instalment.completed", {
+        await set_next_due(date_to_run)
+        events.append((user_id, "sip.instalment.completed", {
             "sip_id": sip_id,
             "due_date": date_to_run.isoformat(),
             "amount": str(quote.amount_inr),
             "grams": str(quote.grams),
-        })
+        }))
         results.append(inst)
 
     except PriceSourceError as exc:
         # Hold as pending — do NOT advance next_due
-        inst = await _upsert_instalment(
-            sip_id=sip["id"],
+        inst = await _upsert_instalment_tx(
+            conn,
+            sip_id=sip_id,
             user_id=user_id,
             due_date=date_to_run,
             status="pending",
             note=str(exc),
         )
-        record(user_id, "sip.instalment.pending", {
+        events.append((user_id, "sip.instalment.pending", {
             "sip_id": sip_id,
             "due_date": date_to_run.isoformat(),
             "reason": str(exc),
-        })
+        }))
         results.append(inst)
 
     except GoldCalculationError as exc:
-        inst = await _upsert_instalment(
-            sip_id=sip["id"],
+        inst = await _upsert_instalment_tx(
+            conn,
+            sip_id=sip_id,
             user_id=user_id,
             due_date=date_to_run,
             status="skipped",
             note=f"Calculation error: {exc}",
         )
-        await _advance_next_due(sip["id"], date_to_run, sip["frequency"])
-        record(user_id, "sip.instalment.skipped", {
+        await set_next_due(date_to_run)
+        events.append((user_id, "sip.instalment.skipped", {
             "sip_id": sip_id, "due_date": date_to_run.isoformat(),
             "note": str(exc),
-        })
+        }))
         results.append(inst)
 
-    return results
+    return results, events
 
 
 async def run_all_due_instalments(as_of: datetime.date) -> list[InstalmentResponse]:
@@ -416,16 +545,16 @@ async def _fetch_sip(sip_id: int):
     return rows[0]
 
 
-async def _get_instalment(sip_id: int, due_date: datetime.date):
-    async with get_db() as conn:
-        rows = await conn.execute_fetchall(
-            "SELECT * FROM sip_instalments WHERE sip_id = ? AND due_date = ?",
-            (sip_id, due_date.isoformat()),
-        )
+async def _get_instalment_tx(conn, sip_id: int, due_date: datetime.date):
+    rows = await conn.execute_fetchall(
+        "SELECT * FROM sip_instalments WHERE sip_id = ? AND due_date = ?",
+        (sip_id, due_date.isoformat()),
+    )
     return rows[0] if rows else None
 
 
-async def _upsert_instalment(
+async def _upsert_instalment_tx(
+    conn,
     sip_id: int,
     user_id: str,
     due_date: datetime.date,
@@ -436,45 +565,32 @@ async def _upsert_instalment(
     note: Optional[str] = None,
 ) -> InstalmentResponse:
     """
-    Insert a new instalment row, or update it if one already exists for
-    this (sip_id, due_date). This handles the case where a pending instalment
-    is later completed or skipped.
+    Insert or update one instalment row inside the caller's transaction.
+    Never commits — the caller owns the BEGIN IMMEDIATE transaction.
     """
     executed_at = (
         datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
         if status == "completed" else None
     )
-    async with get_db() as conn:
-        await conn.execute(
-            """
-            INSERT INTO sip_instalments
-                (sip_id, user_id, due_date, status, amount_inr, grams,
-                 price_per_gram, note, executed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(sip_id, due_date) DO UPDATE SET
-                status        = excluded.status,
-                amount_inr    = excluded.amount_inr,
-                grams         = excluded.grams,
-                price_per_gram = excluded.price_per_gram,
-                note          = excluded.note,
-                executed_at   = excluded.executed_at
-            """,
-            (sip_id, user_id, due_date.isoformat(), status,
-             amount_inr, grams, price_per_gram, note, executed_at),
-        )
-        await conn.commit()
-        rows = await conn.execute_fetchall(
-            "SELECT * FROM sip_instalments WHERE sip_id = ? AND due_date = ?",
-            (sip_id, due_date.isoformat()),
-        )
+    await conn.execute(
+        """
+        INSERT INTO sip_instalments
+            (sip_id, user_id, due_date, status, amount_inr, grams,
+             price_per_gram, note, executed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(sip_id, due_date) DO UPDATE SET
+            status        = excluded.status,
+            amount_inr    = excluded.amount_inr,
+            grams         = excluded.grams,
+            price_per_gram = excluded.price_per_gram,
+            note          = excluded.note,
+            executed_at   = excluded.executed_at
+        """,
+        (sip_id, user_id, due_date.isoformat(), status,
+         amount_inr, grams, price_per_gram, note, executed_at),
+    )
+    rows = await conn.execute_fetchall(
+        "SELECT * FROM sip_instalments WHERE sip_id = ? AND due_date = ?",
+        (sip_id, due_date.isoformat()),
+    )
     return _row_to_instalment(rows[0])
-
-
-async def _advance_next_due(sip_id: int, ran_date: datetime.date, frequency: str) -> None:
-    new_due = _advance_due(ran_date, frequency)
-    async with get_db() as conn:
-        await conn.execute(
-            "UPDATE sips SET next_due = ? WHERE id = ?",
-            (new_due.isoformat(), sip_id),
-        )
-        await conn.commit()

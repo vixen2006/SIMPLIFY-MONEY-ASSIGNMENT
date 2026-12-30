@@ -46,9 +46,9 @@ async def client(tmp_path, monkeypatch):
     import app.events as ev;    importlib.reload(ev)
     import app.clock as clk;    importlib.reload(clk)
     import app.intent as intent; importlib.reload(intent)
-    import app.chat as chat;    importlib.reload(chat)
     import app.sips as sips;    importlib.reload(sips)
     import app.purchases as pur; importlib.reload(pur)
+    import app.chat as chat;    importlib.reload(chat)
     import app.main as main;    importlib.reload(main)
 
     clk.set_fake_today(datetime.date(2024, 1, 15))
@@ -260,12 +260,20 @@ async def test_chat_unrelated(client):
 
 @pytest.mark.asyncio
 async def test_chat_sip_create_full(client):
+    # A complete one-turn request still requires explicit "yes" confirmation.
     r = await chat(client, "Set up a monthly SIP of 500 starting 2024-01-15")
     assert r.status_code == 200
     d = r.json()
-    assert d["action"] == "sip_done"
-    assert d["sip"] is not None
-    assert d["sip"]["frequency"] == "monthly"
+    assert d["action"] != "sip_done"
+    assert d["sip"] is None
+    assert "confirm" in d["reply"].lower()
+    assert (await client.get("/sips", params={"user_id": "alice"})).json() == []
+
+    r2 = await chat(client, "yes")
+    d2 = r2.json()
+    assert d2["action"] == "sip_done"
+    assert d2["sip"] is not None
+    assert d2["sip"]["frequency"] == "monthly"
 
 
 @pytest.mark.asyncio
@@ -280,8 +288,9 @@ async def test_chat_sip_create_partial(client):
 
 @pytest.mark.asyncio
 async def test_chat_sip_list(client):
-    # Create one first
+    # Create one first (SIP needs explicit confirmation).
     await chat(client, "Set up a daily SIP of 100 starting 2024-01-15")
+    await chat(client, "yes")
     r = await chat(client, "Show my SIPs")
     assert r.status_code == 200
     assert r.json()["action"] == "show_sip_list"

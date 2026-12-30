@@ -22,6 +22,14 @@ purchase.confirmed  purchase_id, quote_id, amount, grams
 purchase.duplicate  purchase_id (same purchase_key reused — not an error)
 purchase.rejected   quote_id, reason (already confirmed, wrong user, etc.)
 ledger.fetched      entry_count
+sip.created         sip_id, amount, frequency, start_date
+sip.duplicate       sip_id (same sip_key or identical active SIP)
+sip.rejected        amount_raw, reason
+sip.paused          sip_id
+sip.cancelled       sip_id
+sip.instalment.completed  sip_id, due_date, amount, grams
+sip.instalment.pending    sip_id, due_date, reason
+sip.instalment.skipped    sip_id, due_date, note
 
 SAFETY
 ------

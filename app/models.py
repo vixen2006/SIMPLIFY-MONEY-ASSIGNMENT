@@ -60,7 +60,11 @@ class PurchaseResponse(BaseModel):
 
 
 class LedgerEntry(BaseModel):
-    purchase_id: int
+    kind: str = "purchase"          # "purchase" | "sip"
+    purchase_id: Optional[int] = None
+    sip_id: Optional[int] = None
+    instalment_id: Optional[int] = None
+    due_date: Optional[str] = None
     amount_inr: str
     gold_value_inr: str
     gst_inr: str

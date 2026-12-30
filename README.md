@@ -100,11 +100,12 @@ When `PRICE_SOURCE_DOWN=1`, SIP instalments that fall due are held as `pending` 
 gold-bot/
 ├── app/
 │   ├── clock.py        single source of "today"; overridable in tests
-│   ├── chat.py         stateless chat dispatcher
+│   ├── chat.py         chat dispatcher using per-user memory + pending action
 │   ├── db.py           SQLite schema and connection helper
 │   ├── events.py       durable per-user event log (JSON lines)
-│   ├── intent.py       intent detection: Groq LLM + rule-based fallback
+│   ├── intent.py       intent detection: Groq/Gemini LLM + rule-based fallback
 │   ├── main.py         FastAPI routes and demo HTML page
+│   ├── memory.py       per-user chat history and pending action (SQLite)
 │   ├── models.py       Pydantic request / response shapes
 │   ├── money.py        gold price calculations (Decimal only, no floats)
 │   ├── purchases.py    quote and purchase logic with idempotency
@@ -114,7 +115,8 @@ gold-bot/
 │   ├── test_purchases.py
 │   ├── test_events.py
 │   ├── test_sips.py
-│   └── test_chat.py
+│   ├── test_chat.py
+│   └── test_chat_memory.py
 ├── config.py           gold price and purchase limits (env-overridable)
 ├── show_journey.py     CLI: print one user's event log in order
 ├── verify.py           end-to-end verify script
@@ -135,7 +137,7 @@ gold-bot/
 
 **Idempotency keys on every write.** `quote_key`, `purchase_key`, and `sip_key` are client-supplied UUIDs. Sending the same key twice returns the existing row unchanged — no double charges, even under network retries or concurrent requests.
 
-**Stateless chat.** The `/chat` endpoint takes an optional `quote_id` from the frontend rather than keeping server-side session state. The quote itself (in the `quotes` table) is the state that matters.
+**Chat memory with newest-message priority.** Each user's last 5 exchanges and one pending action (buy or SIP) live in SQLite, keyed by `user_id`. The newest message always wins: changing the amount creates a new quote and abandons the old one, topic changes are answered directly, errors keep the pending action so "try again" works, and "cancel"/"no"/"rehne do" clears it. The server's pending quote is authoritative; a client-supplied `quote_id` cannot confirm a stale quote. Nothing is bought or set up without the latest details being confirmed, and all prices/amounts come from code. See `DECISIONS.md` Entry 4.
 
 **Single clock module.** `app/clock.py` is the only place that reads the current date. Tests override it with `set_fake_today()`; the demo's "Advance one day" button calls `advance_fake_day()`. This eliminates the class of off-by-one bugs where the validator and the scheduler disagree on what day it is.
 

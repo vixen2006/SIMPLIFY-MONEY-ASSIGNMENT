@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Simple Money with Penny</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<i class="coin" style="left:6%;top:78%"></i><i class="coin" style="right:4%;top:58%;animation-delay:-2s"></i><i class="coin" style="right:30%;top:3%;animation-delay:-4s"></i>
+
+<div id="intro">
+  <canvas id="film" role="img" aria-label="Opening: a gold coin reveals Simple Money and Penny"></canvas>
+  <div id="meet">
+    <div class="penny" data-pose="waving"></div>
+    <h2>Hi, I’m Penny</h2><br>
+    <button class="go" id="enter" type="button">Step inside</button>
+  </div>
+  <button id="skip" type="button">Skip intro</button>
+</div>
+
+<div class="app">
+<nav aria-label="Main">
+  <h2>Simple Money</h2>
+  <button class="on" data-s="flow" type="button">How it works</button>
+  <button data-s="home" type="button">Overview</button>
+  <button data-s="chat" type="button">Chat with Penny</button>
+  <button data-s="buy" type="button">Buy gold</button>
+  <button data-s="sip" type="button">My SIPs</button>
+  <button data-s="ledger" type="button">Ledger</button>
+  <button data-s="demo" type="button">Demo controls</button>
+  <button id="replay" type="button">Replay intro</button>
+  <select id="userSelect" aria-label="Demo user">
+    <option value="alice">alice</option>
+    <option value="bob">bob</option>
+    <option value="carol">carol</option>
+  </select>
+  <p class="nav-note">Simulated payments</p>
+</nav>
+
+<main>
+  <section class="screen on" id="flow" aria-labelledby="flowTitle">
+    <div class="hero">
+      <div>
+        <h1 id="flowTitle">How Penny turns a message into gold</h1>
+        <p>Follow the light, or tap a step. Gold is 24K (99.9%) and all payments are simulated.</p>
+      </div>
+      <div class="stage"><div class="penny" data-pose="waving"></div></div>
+    </div>
+    <div class="card scroll"><svg id="board" viewBox="0 0 900 340" aria-label="Workflow: how Penny handles your request"></svg></div>
+    <div class="card" id="why" aria-live="polite"></div>
+  </section>
+
+  <section class="screen" id="home" aria-labelledby="homeTitle">
+    <div class="card hero">
+      <div>
+        <h1 id="homeTitle">Little coins, golden days</h1>
+        <p>Chat with Penny, buy 24K (99.9%) gold and grow a SIP. Payments are simulated.</p><br>
+        <button class="go" data-s="chat" type="button">Talk to Penny</button>
+      </div>
+      <div class="stage"><div class="penny" data-pose="waving"></div></div>
+    </div>
+    <div class="row">
+      <div class="card">Your gold<div class="big" id="ovGold">Loading…</div></div>
+      <div class="card">Invested<div class="big" id="ovInvested">Loading…</div></div>
+      <div class="card">Price per gram <span class="label-small">24K (99.9%)</span><div class="big" id="ovPrice">Loading…</div></div>
+    </div>
+    <p class="muted center">Simulated payments only — no real money or gold is moved.</p>
+  </section>
+
+  <section class="screen" id="chat" aria-labelledby="chatTitle">
+    <h1 id="chatTitle">Ask Penny</h1>
+    <p id="chatPending" class="muted" aria-live="polite"></p>
+    <p class="status" id="chatStatus" role="status"></p>
+    <div class="card chat" id="log" aria-live="polite"></div>
+    <form id="cf">
+      <input id="ci" aria-label="Message" placeholder="Ask about gold prices, buying or SIPs" autocomplete="off">
+      <button class="go" id="cSend" type="submit">Send</button>
+    </form>
+    <p class="muted">Penny uses the real chat API. Your conversation history and pending action are kept on the server for this user. Payments are simulated.</p>
+  </section>
+
+  <section class="screen" id="buy" aria-labelledby="buyTitle">
+    <h1 id="buyTitle">Buy gold <span class="purity-inline">24K (99.9%)</span></h1>
+    <div class="card hero">
+      <div class="grow">
+        <form id="quoteForm" class="inline-form">
+          <label for="amountInput">Amount (₹)
+            <input id="amountInput" inputmode="decimal" placeholder="Amount in ₹" autocomplete="off">
+          </label>
+          <button class="go" id="quoteBtn" type="submit">Get quote</button>
+        </form>
+        <p class="muted">Price is for 24K (99.9%) gold and 3% GST is included in the amount. Payment is simulated — no real money or gold is moved.</p>
+        <p class="status" id="buyStatus" role="status"></p>
+        <div id="quoteResult" aria-live="polite"></div>
+      </div>
+      <div class="stage"><div class="penny" data-pose="happy"></div></div>
+    </div>
+  </section>
+
+  <section class="screen" id="sip" aria-labelledby="sipTitle">
+    <h1 id="sipTitle">My SIPs</h1>
+    <div class="card">
+      <h2>Create a SIP</h2>
+      <p class="muted">Every SIP is reviewed before it is created. Payment is simulated.</p>
+      <form id="sipForm" class="sip-form">
+        <label>Amount (₹)
+          <input id="sipAmount" inputmode="decimal" placeholder="Amount in ₹" autocomplete="off">
+        </label>
+        <label>Frequency
+          <select id="sipFreq">
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+            <option value="monthly" selected>Monthly</option>
+          </select>
+        </label>
+        <label>Start date
+          <input id="sipStart" type="date">
+        </label>
+        <button class="go" id="sipReviewBtn" type="submit">Review SIP</button>
+      </form>
+      <div id="sipConfirm" class="confirm" hidden>
+        <p id="sipConfirmText"></p>
+        <div class="actions">
+          <button class="go" id="sipConfirmBtn" type="button">Confirm SIP (simulated)</button>
+          <button class="btn-soft" id="sipConfirmCancel" type="button">Back</button>
+        </div>
+      </div>
+      <p class="status" id="sipStatus" role="status"></p>
+    </div>
+    <div class="card">
+      <div class="list-head">
+        <h2>Your SIPs</h2>
+        <button class="btn-soft" id="sipRefresh" type="button">Refresh SIPs</button>
+      </div>
+      <div id="sipList" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <section class="screen" id="ledger" aria-labelledby="ledgerTitle">
+    <h1 id="ledgerTitle">Ledger</h1>
+    <div class="list-head">
+      <p class="muted">One-time purchases and completed SIP instalments. Gold is 24K (99.9%); payments are simulated.</p>
+      <button class="btn-soft" id="ledgerRefresh" type="button">Refresh Ledger</button>
+    </div>
+    <p class="status" id="ledgerStatus" role="status"></p>
+    <div class="card scroll" id="ledgerResult" aria-live="polite"></div>
+  </section>
+
+  <section class="screen" id="demo" aria-labelledby="demoTitle">
+    <h1 id="demoTitle">Demo controls</h1>
+    <p class="muted">These controls change the real backend for all users.</p>
+    <div class="row">
+      <div class="card">
+        <h2>Demo day</h2>
+        <p>Current demo date: <span class="big-small" id="demoDate">Loading…</span></p>
+        <p class="muted">Advancing the day runs any due SIP instalments on the backend.</p>
+        <button class="go" id="advanceDayBtn" type="button">Advance one day</button>
+        <p class="status" id="advanceStatus" role="status"></p>
+        <div id="advanceResult" aria-live="polite"></div>
+      </div>
+      <div class="card">
+        <h2>Price source</h2>
+        <label for="priceSwitch">Price source for 24K (99.9%) gold</label>
+        <select id="priceSwitch">
+          <option value="0">Working — prices available</option>
+          <option value="1">Down — simulate failure</option>
+        </select>
+        <p class="status" id="priceStatus" role="status"></p>
+        <p class="muted">While down, new quotes fail and due SIP instalments stay pending until the source is back. Takes effect immediately without restarting the server.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>Simulated payments only — no real money or gold is moved. Gold price is shown as 24K (99.9%).</footer>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

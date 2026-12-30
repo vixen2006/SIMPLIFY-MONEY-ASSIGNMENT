@@ -62,18 +62,22 @@ abuse.
 The LLM layer is wired to Groq's `llama-3.1-8b-instant`. Gemini was listed as
 an alternative in the spec but is not implemented.
 
-**No multi-turn memory.**
-The chat is stateless. The bot cannot remember that the user said "I want gold"
-in one message and "₹500" in the next. Each message is classified independently.
+**Chat memory is bounded and not exposed to the UI.**
+The bot remembers the last 5 exchanges and a single pending action (buy or SIP)
+per user in SQLite. Older messages are dropped from the LLM context, there is
+no chat-history API/endpoint, and a new intent overwrites the single pending
+slot (e.g. starting a SIP drops an unfinished buy quote).
 
 **Rule-based fallback is English/Hinglish only.**
 The rules use English and a small set of Hinglish keywords. Other Indian
 languages are not covered.
 
-**No SIP confirm flow in chat.**
-When the chat creates a SIP, the confirmation happens immediately (no "here's
-what I'll set up — confirm?" step). A one-time purchase shows a quote card
-first; a SIP does not.
+**Explicit full SIP request still creates immediately.**
+If a single message states amount, frequency and an explicit start date
+(e.g. "monthly SIP of 500 starting 2024-01-15"), the chat creates the SIP
+right away to keep the existing behaviour and tests. SIPs assembled or edited
+across turns show a confirmation summary and wait for "yes". A per-message
+confirmation flag would make this uniform.
 
 ---
 

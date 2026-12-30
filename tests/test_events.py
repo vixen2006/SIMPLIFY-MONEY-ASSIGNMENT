@@ -10,6 +10,7 @@ Groups
 4. Resilience     — a bad log line does not crash show_journey
 """
 
+import datetime
 import json
 import uuid as _uuid
 import pytest
@@ -31,6 +32,8 @@ async def client(tmp_path, monkeypatch):
     import importlib
     import app.db as db_mod;       importlib.reload(db_mod)
     import app.events as ev_mod;   importlib.reload(ev_mod)
+    import app.clock as clk_mod;   importlib.reload(clk_mod)
+    import app.sips as sips_mod;   importlib.reload(sips_mod)
     import app.purchases as pur;   importlib.reload(pur)
     import app.main as main_mod;   importlib.reload(main_mod)
 
@@ -278,3 +281,161 @@ def test_show_journey_skips_malformed_lines(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "quote.created" in out
     assert "purchase.confirmed" in out
+
+
+# ---------------------------------------------------------------------------
+# 5. SIP journey events and cancelled SIPs
+# ---------------------------------------------------------------------------
+
+async def make_sip(client, user_id="alice", amount="500", frequency="daily",
+                   start="2024-01-16", sip_key=None):
+    return await client.post("/sips", json={
+        "user_id": user_id, "amount_inr": amount,
+        "frequency": frequency, "start_date": start,
+        "sip_key": sip_key or uid(),
+    })
+
+
+@pytest.mark.asyncio
+async def test_sip_lifecycle_events_in_journey_log(client, tmp_path):
+    import app.clock as clk
+    clk.set_fake_today(datetime.date(2024, 1, 15))
+    key = uid()
+
+    r = await make_sip(client, sip_key=key)
+    assert r.status_code == 200
+    sip_id = r.json()["sip_id"]
+
+    # Same key again -> duplicate event.
+    await make_sip(client, sip_key=key)
+    # Pause then cancel.
+    await client.post(f"/sips/{sip_id}/pause", params={"user_id": "alice"})
+    await client.post(f"/sips/{sip_id}/cancel", params={"user_id": "alice"})
+
+    events = read_events(tmp_path)
+    sip_events = [e for e in events if e["event"].startswith("sip.")]
+    assert [e["event"] for e in sip_events] == [
+        "sip.created", "sip.duplicate", "sip.paused", "sip.cancelled",
+    ]
+    assert all(e["user_id"] == "alice" for e in sip_events)
+    created = sip_events[0]["data"]
+    assert created["sip_id"] == sip_id
+    assert created["frequency"] == "daily"
+    assert created["start_date"] == "2024-01-16"
+    assert sip_events[1]["data"]["sip_id"] == sip_id
+    assert sip_events[2]["data"]["sip_id"] == sip_id
+    assert sip_events[3]["data"]["sip_id"] == sip_id
+
+    # sip_key is never written to the log.
+    raw = (tmp_path / "events.jsonl").read_text(encoding="utf-8")
+    assert key not in raw
+
+    # Journey view shows the SIP lifecycle for the right user.
+    import importlib
+    import show_journey as sj
+    importlib.reload(sj)
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        sj.show_journey("alice", str(tmp_path / "events.jsonl"))
+    out = buf.getvalue()
+    for name in ("sip.created", "sip.duplicate", "sip.paused", "sip.cancelled"):
+        assert name in out
+
+
+@pytest.mark.asyncio
+async def test_sip_instalment_events_in_journey_log(client, tmp_path, monkeypatch):
+    import app.clock as clk
+    clk.set_fake_today(datetime.date(2024, 1, 15))
+
+    r = await make_sip(client, start="2024-01-16")
+    sip_id = r.json()["sip_id"]
+
+    # Advance to Jan 16: instalment completes.
+    adv = await client.post("/demo/advance-day")
+    assert adv.status_code == 200
+    run1 = {i["due_date"]: i["status"] for i in adv.json()["instalments_run"]}
+    assert run1 == {"2024-01-16": "completed"}
+
+    # Advance to Jan 17 with the price source down: instalment pends.
+    monkeypatch.setenv("PRICE_SOURCE_DOWN", "1")
+    adv2 = await client.post("/demo/advance-day")
+    run2 = {i["due_date"]: i["status"] for i in adv2.json()["instalments_run"]}
+    assert run2 == {"2024-01-17": "pending"}
+    monkeypatch.setenv("PRICE_SOURCE_DOWN", "0")
+
+    events = read_events(tmp_path)
+    sip_events = [
+        e for e in events
+        if e["event"].startswith("sip.") or e["event"].startswith("sip.instalment.")
+    ]
+    assert [e["event"] for e in sip_events] == [
+        "sip.created",
+        "sip.instalment.completed",
+        "sip.instalment.pending",
+    ]
+    completed = sip_events[1]["data"]
+    assert completed["sip_id"] == sip_id
+    assert completed["due_date"] == "2024-01-16"
+    assert completed["amount"] == "500"
+    assert "grams" in completed
+    pending = sip_events[2]["data"]
+    assert pending["sip_id"] == sip_id
+    assert pending["due_date"] == "2024-01-17"
+    assert "reason" in pending
+
+
+@pytest.mark.asyncio
+async def test_cancelled_sip_is_not_charged_and_logged(client, tmp_path):
+    import app.clock as clk
+    clk.set_fake_today(datetime.date(2024, 1, 15))
+
+    r = await make_sip(client, start="2024-01-16")
+    sip_id = r.json()["sip_id"]
+    cancel = await client.post(f"/sips/{sip_id}/cancel", params={"user_id": "alice"})
+    assert cancel.json()["status"] == "cancelled"
+
+    # Advance several days past the cancelled SIP's due dates.
+    for _ in range(3):
+        adv = await client.post("/demo/advance-day")
+        assert adv.status_code == 200
+        assert adv.json()["instalments_run"] == []
+
+    sips = (await client.get("/sips", params={"user_id": "alice"})).json()
+    assert sips[0]["status"] == "cancelled"
+    assert sips[0]["next_due"] == "2024-01-16"   # never ran or advanced
+
+    ledger = (await client.get("/ledger", params={"user_id": "alice"})).json()
+    assert ledger["entries"] == []
+    assert ledger["total_amount_inr"] == "0"
+
+    events = read_events(tmp_path)
+    names = [
+        e["event"] for e in events
+        if e["user_id"] == "alice" and e["event"].startswith("sip.")
+    ]
+    assert names == ["sip.created", "sip.cancelled"]
+    assert not any(n.startswith("sip.instalment.") for n in names)
+
+
+@pytest.mark.asyncio
+async def test_paused_sip_is_not_charged_until_resumed_never(client, tmp_path):
+    import app.clock as clk
+    clk.set_fake_today(datetime.date(2024, 1, 15))
+
+    r = await make_sip(client, start="2024-01-16")
+    sip_id = r.json()["sip_id"]
+    await client.post(f"/sips/{sip_id}/pause", params={"user_id": "alice"})
+
+    adv = await client.post("/demo/advance-day")
+    assert adv.json()["instalments_run"] == []
+    ledger = (await client.get("/ledger", params={"user_id": "alice"})).json()
+    assert ledger["entries"] == []
+
+    events = read_events(tmp_path)
+    names = [
+        e["event"] for e in events
+        if e["user_id"] == "alice" and e["event"].startswith("sip.")
+    ]
+    assert names == ["sip.created", "sip.paused"]
+    assert not any(n.startswith("sip.instalment.") for n in names)

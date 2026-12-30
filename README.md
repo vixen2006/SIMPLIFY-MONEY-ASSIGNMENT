@@ -1,4 +1,4 @@
-# Gold Bot — Simplify Money / Kuber.AI Assignment
+# Gold Bot — Simplify Money / Penny AI Assignment
 
 A chatbot that answers gold questions, handles simulated digital gold purchases, and manages Gold SIPs (Systematic Investment Plans), plus a static Penny UI. Built with FastAPI, SQLite, and an optional Groq LLM key (falls back to rule-based intent detection without one).
 

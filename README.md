@@ -1,6 +1,6 @@
 # Gold Bot — Simplify Money / Kuber.AI Assignment
 
-A chatbot that answers gold questions, handles simulated digital gold purchases, and manages Gold SIPs (Systematic Investment Plans). Built with FastAPI, SQLite, and an optional Groq LLM key (falls back to rule-based intent detection without one).
+A chatbot that answers gold questions, handles simulated digital gold purchases, and manages Gold SIPs (Systematic Investment Plans), plus a static Penny UI. Built with FastAPI, SQLite, and an optional Groq LLM key (falls back to rule-based intent detection without one).
 
 ---
 
@@ -56,7 +56,7 @@ uvicorn app.main:app --reload
 pytest -q
 ```
 
-120 tests across money calculations, purchases, SIPs, event log, and chat intent routing.
+257 tests across money calculations, purchases, SIPs, event log, chat intent routing, help/explain intents, and the Penny UI API.
 
 ---
 
@@ -94,6 +94,23 @@ When `PRICE_SOURCE_DOWN=1`, SIP instalments that fall due are held as `pending` 
 
 ---
 
+## The Penny UI
+
+The app serves a static single-page UI at `/` (files: `app/static/index.html`, `app/static/style.css`, `app/static/app.js`). It provides the film/Skip/Replay intro, the How-it-works board, chat, buy, SIPs, ledger, and demo controls (advance day, price-source switch). Chat bubbles no longer show the backend `intent`/`source` labels; those stay in the API response and in the event log. Read-only helpers exist for the UI: `GET /chat/history` (per-user messages and pending action) and `GET /price` (current 24K (99.9%) price per gram).
+
+---
+
+## Help and explain intents
+
+Penny recognizes:
+
+- `help` — "what can you do", "help", "kya kya kar sakte ho", and typos/Hinglish variants.
+- `explain` with a topic: `sip`, `digital_gold`, `24k`, `gst`, `grams`, `quotes`, `pause`, `cancel`, `pause_cancel`, or `sell`.
+
+Replies are written in code and match what the app really does; selling, 22K/18K, physical gold delivery, and resume are explicitly called out as not supported. A question never creates a quote, SIP, purchase, or pending action, and never erases one; only truly unclear input gets a single clarifying question.
+
+---
+
 ## Project layout
 
 ```
@@ -104,19 +121,23 @@ gold-bot/
 │   ├── db.py           SQLite schema and connection helper
 │   ├── events.py       durable per-user event log (JSON lines)
 │   ├── intent.py       intent detection: Groq/Gemini LLM + rule-based fallback
-│   ├── main.py         FastAPI routes and demo HTML page
+│   ├── main.py         FastAPI routes and the static Penny UI
 │   ├── memory.py       per-user chat history and pending action (SQLite)
 │   ├── models.py       Pydantic request / response shapes
 │   ├── money.py        gold price calculations (Decimal only, no floats)
+│   ├── prices.py       runtime price source (env/demo switch, PriceSourceError)
 │   ├── purchases.py    quote and purchase logic with idempotency
-│   └── sips.py         SIP lifecycle, scheduler, missed-instalment policy
+│   ├── sips.py         SIP lifecycle, scheduler, missed-instalment policy
+│   └── static/         served UI: index.html, style.css, app.js
 ├── tests/
 │   ├── test_money.py
 │   ├── test_purchases.py
 │   ├── test_events.py
 │   ├── test_sips.py
 │   ├── test_chat.py
-│   └── test_chat_memory.py
+│   ├── test_chat_memory.py
+│   ├── test_help_explain.py
+│   └── test_ui_api.py
 ├── config.py           gold price and purchase limits (env-overridable)
 ├── show_journey.py     CLI: print one user's event log in order
 ├── verify.py           end-to-end verify script
@@ -138,6 +159,8 @@ gold-bot/
 **Idempotency keys on every write.** `quote_key`, `purchase_key`, and `sip_key` are client-supplied UUIDs. Sending the same key twice returns the existing row unchanged — no double charges, even under network retries or concurrent requests.
 
 **Chat memory with newest-message priority.** Each user's last 5 exchanges and one pending action (buy or SIP) live in SQLite, keyed by `user_id`. The newest message always wins: changing the amount creates a new quote and abandons the old one, topic changes are answered directly, errors keep the pending action so "try again" works, and "cancel"/"no"/"rehne do" clears it. The server's pending quote is authoritative; a client-supplied `quote_id` cannot confirm a stale quote. Nothing is bought or set up without the latest details being confirmed, and all prices/amounts come from code. See `DECISIONS.md` Entry 4.
+
+**Questions never act.** Help, explain, gold_info, investment_advice, itr_query, smalltalk, unrelated, and unclear are read-only: they never create a quote, SIP, or purchase, and never erase or overwrite a pending action. Only imperatives/confirmations can act, and questions still keep the pending action usable.
 
 **Single clock module.** `app/clock.py` is the only place that reads the current date. Tests override it with `set_fake_today()`; the demo's "Advance one day" button calls `advance_fake_day()`. This eliminates the class of off-by-one bugs where the validator and the scheduler disagree on what day it is.
 
